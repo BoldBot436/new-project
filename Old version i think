@@ -1,0 +1,650 @@
+
+-- Rayfield UI library (downloaded from sirius.menu on every run)
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+local RunService        = game:GetService("RunService")
+local Players           = game:GetService("Players")
+local Workspace         = game:GetService("Workspace")
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage") -- unused
+local UserInputService  = game:GetService("UserInputService")  -- unused
+
+local LocalPlayer = Players.LocalPlayer
+local Camera      = Workspace.CurrentCamera
+local Mouse       = LocalPlayer:GetMouse()
+
+-- Settings / state
+local rainbowHue          = 0
+local rainbowFov          = false
+local rainbowSpeed        = 0.005
+local fovRadius           = 100
+local isAiming            = false      -- right mouse held
+local predictionStrength  = 0.065
+local smoothing           = 0.05       -- lerp alpha (slider sets it to 1 - value/100)
+local aimbotEnabled       = false
+local wallCheck           = true
+local stickyAim           = false
+local teamCheck           = false
+local healthCheck         = false
+local minHealth           = 0
+local ignorePassive       = true
+local forceFieldIsPassive = true
+local fovColor            = Color3.fromRGB(255, 0, 0)
+local targetedFovColor    = Color3.fromRGB(0, 255, 0)
+local targetPartName      = "Head"
+
+---------------------------------------------------------------------------
+-- Passive-player detection (players the aimbot should ignore)
+---------------------------------------------------------------------------
+local function isPassive(player)
+    if not ignorePassive then return false end
+    local character = player.Character
+    if not character then return false end
+
+    if player:GetAttribute("Passive") == true or player:GetAttribute("passive") == true then return true end
+    if character:GetAttribute("Passive") == true or character:GetAttribute("passive") == true then return true end
+    if CollectionService:HasTag(character, "Passive") or CollectionService:HasTag(character, "passive") then return true end
+    if CollectionService:HasTag(player, "Passive") or CollectionService:HasTag(player, "passive") then return true end
+
+    local passiveValue = character:FindFirstChild("Passive") or player:FindFirstChild("Passive")
+    if passiveValue and passiveValue:IsA("BoolValue") and passiveValue.Value == true then return true end
+
+    local passiveStatus = character:FindFirstChild("PassiveStatus") or player:FindFirstChild("PassiveStatus")
+    if passiveStatus and passiveStatus:IsA("IntValue") and passiveStatus.Value == 1 then return true end
+
+    if character:FindFirstChild("Passive") and character.Passive:IsA("Folder") then return true end
+
+    if player.Team then
+        local teamName = player.Team.Name
+        if teamName == "Passive" or teamName == "Spectator" or teamName == "passive" then return true end
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid:GetState() == Enum.HumanoidStateType.Dead then return true end
+
+    if forceFieldIsPassive then
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if root and root.Material == Enum.Material.ForceField then return true end
+    end
+
+    return false
+end
+
+---------------------------------------------------------------------------
+-- Weapon mods (overwrite gun stat values)
+---------------------------------------------------------------------------
+local WEAPON_MODS = {
+    FastAiming      = { params = {"AimSpeed"},                    active_value = 0.00001,   default_value = 1, display_name = "Fast Aiming" },
+    PerfectAccuracy = { params = {"scatter"},                     active_value = 999,       default_value = 1, display_name = "Perfect Accuracy" },
+    ReloadSpeed     = { params = {"ReloadSpeed", "ReloadSpeed2"}, active_value = 0.00001,   default_value = 1, display_name = "Reload Speed" },
+    PerfectFirerate = { params = {"waittime"},                    active_value = 0.00001,   default_value = 1, display_name = "Perfect Firerate" },
+    InsatntEquip    = { params = {"EquipSpeed"},                  active_value = 0.0000001, default_value = 1, display_name = "Instant Equip" },
+}
+
+local modEnabled = {}
+for modName in pairs(WEAPON_MODS) do modEnabled[modName] = false end
+
+local originalValues = {}   -- originalValues[tool][statName] = value before modding
+local modLoopRunning = false
+
+local function getGunTools()
+    local tools = {}
+    if LocalPlayer.Character then
+        for _, obj in ipairs(LocalPlayer.Character:GetDescendants()) do
+            if obj:IsA("Tool") and obj:FindFirstChild("AttachmentFolder") then
+                table.insert(tools, obj)
+            end
+        end
+    end
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, obj in ipairs(backpack:GetChildren()) do
+            if obj:IsA("Tool") and obj:FindFirstChild("AttachmentFolder") then
+                table.insert(tools, obj)
+            end
+        end
+    end
+    return tools
+end
+
+-- Creates a fake "attachment" inside the gun whose Stats folder the game reads
+local function ensureAttachmentStructure(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    local attachmentFolder = tool:FindFirstChild("AttachmentFolder")
+    if not attachmentFolder then return false end
+
+    local fakeAttachment = attachmentFolder:FindFirstChild("Tool") or Instance.new("Tool")
+    fakeAttachment.Name = "Tool"
+    fakeAttachment.Parent = attachmentFolder
+
+    if not fakeAttachment:FindFirstChild("IsAttachment") then
+        local isAttachment = Instance.new("StringValue")
+        isAttachment.Name = "IsAttachment"
+        isAttachment.Value = "Gripp"
+        isAttachment.Parent = fakeAttachment
+    end
+
+    if not fakeAttachment:FindFirstChild("Weight") then
+        local weight = Instance.new("NumberValue")
+        weight.Name = "Weight"
+        weight.Value = 0.1
+        weight.Parent = fakeAttachment
+
+        local originalWeight = Instance.new("NumberValue")
+        originalWeight.Name = "OriginalWeight"
+        originalWeight.Value = 0.1
+        originalWeight.Parent = weight
+    end
+
+    local stats = fakeAttachment:FindFirstChild("Stats") or Instance.new("Folder")
+    stats.Name = "Stats"
+    stats.Parent = fakeAttachment
+    return true
+end
+
+local function applyMods(tool)
+    if not ensureAttachmentStructure(tool) then return end
+    local fakeAttachment = tool.AttachmentFolder:FindFirstChild("Tool")
+    if not fakeAttachment then return end
+    local stats = fakeAttachment:FindFirstChild("Stats")
+    if not stats then return end
+
+    for modName, mod in pairs(WEAPON_MODS) do
+        for _, statName in ipairs(mod.params) do
+            if not originalValues[tool] then originalValues[tool] = {} end
+            if originalValues[tool][statName] == nil then
+                local existing = stats:FindFirstChild(statName)
+                originalValues[tool][statName] = existing and existing.Value or mod.default_value
+            end
+            local value = modEnabled[modName] and mod.active_value or originalValues[tool][statName]
+            local statValue = stats:FindFirstChild(statName) or Instance.new("NumberValue")
+            statValue.Name = statName
+            statValue.Value = value
+            statValue.Parent = stats
+        end
+    end
+end
+
+local function applyModsToAll()
+    for _, tool in ipairs(getGunTools()) do applyMods(tool) end
+end
+
+local function startModLoop()
+    if modLoopRunning then return end
+    modLoopRunning = true
+    task.spawn(function()
+        while modLoopRunning do
+            applyModsToAll()
+            task.wait(0.1)
+        end
+    end)
+end
+
+local function stopModLoop()
+    modLoopRunning = false
+end
+
+local function updateModLoop()
+    for _, enabled in pairs(modEnabled) do
+        if enabled then startModLoop() return end
+    end
+    stopModLoop()
+end
+
+---------------------------------------------------------------------------
+-- Window
+---------------------------------------------------------------------------
+local Window = Rayfield:CreateWindow({
+    Name = "Town",
+    LoadingTitle = "Loading...",
+    LoadingSubtitle = "by Ellix",
+    ConfigurationSaving = { Enabled = true, FolderName = "TownAimbot", FileName = "Config" },
+    Theme = "Default",
+})
+local AimbotTab     = Window:CreateTab("Aimbot")
+local UtilitiesTab  = Window:CreateTab("Utilities")
+local WeaponModsTab = Window:CreateTab("Weapon Mods")
+
+---------------------------------------------------------------------------
+-- Aimbot
+---------------------------------------------------------------------------
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 2
+fovCircle.Radius = fovRadius
+fovCircle.Filled = false
+fovCircle.Color = fovColor
+fovCircle.Visible = false
+
+local currentTarget = nil
+
+local function isTeammate(player)
+    if teamCheck and player.Team == LocalPlayer.Team then return true end
+    return false
+end
+
+-- true = target part is hidden behind something (or missing)
+local function isBehindWall(character)
+    local part = character:FindFirstChild(targetPartName)
+    if not part then return true end
+    local origin = Camera.CFrame.Position
+    local direction = (part.Position - origin).unit * (part.Position - origin).Magnitude
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = { LocalPlayer.Character, character }
+    params.FilterType = Enum.RaycastFilterType.Blacklist
+    local hit = Workspace:Raycast(origin, direction, params)
+    return hit and hit.Instance ~= nil
+end
+
+-- Closest valid player inside the FOV circle (by world distance)
+local function getClosestTarget()
+    local best = nil
+    local bestScreenDist = fovRadius
+    local bestWorldDist = math.huge
+    local camPos = Camera.CFrame.Position
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character and player.Character:FindFirstChild(targetPartName) and not isTeammate(player) then
+            if not isPassive(player) then
+                if player.Character.Humanoid.Health >= minHealth or not healthCheck then
+                    local part = player.Character:FindFirstChild(targetPartName)
+                    local screenPos = Camera:WorldToViewportPoint(part.Position)
+                    local screenPoint = Vector2.new(screenPos.X, screenPos.Y)
+                    local mousePoint = Vector2.new(Mouse.X, Mouse.Y)
+                    local screenDist = (screenPoint - mousePoint).Magnitude
+                    local worldDist = (part.Position - camPos).Magnitude
+
+                    if screenDist < bestScreenDist and screenPos.Z > 0 then
+                        if not isBehindWall(player.Character) or not wallCheck then
+                            if worldDist < bestWorldDist then
+                                bestWorldDist = worldDist
+                                bestScreenDist = screenDist
+                                best = player
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Target position led by the target's velocity
+local function getPredictedPosition(player)
+    if player and player.Character and player.Character:FindFirstChild(targetPartName) and player.Character:FindFirstChild("HumanoidRootPart") then
+        local part = player.Character:FindFirstChild(targetPartName)
+        local root = player.Character.HumanoidRootPart
+        local velocity = root.Velocity
+        return part.Position + (velocity * predictionStrength)
+    end
+    return nil
+end
+
+local function smoothLerp(from, to)
+    return from:Lerp(to, smoothing)
+end
+
+local function aimAt(player)
+    local aimPos = getPredictedPosition(player)
+    if aimPos then
+        if player.Character.Humanoid.Health >= minHealth or not healthCheck then
+            local goal = CFrame.new(Camera.CFrame.Position, aimPos)
+            Camera.CFrame = smoothLerp(Camera.CFrame, goal)
+        end
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    if not aimbotEnabled then return end
+
+    local yOffset = 50
+    fovCircle.Position = Vector2.new(Mouse.X, Mouse.Y + yOffset)
+
+    if rainbowFov then
+        rainbowHue = rainbowHue + rainbowSpeed
+        if rainbowHue > 1 then rainbowHue = 0 end
+        fovCircle.Color = Color3.fromHSV(rainbowHue, 1, 1)
+    else
+        if isAiming and currentTarget then
+            fovCircle.Color = targetedFovColor
+        else
+            fovCircle.Color = fovColor
+        end
+    end
+
+    if isAiming then
+        -- Sticky aim: keep the current target while it stays valid
+        if stickyAim and currentTarget then
+            local part = currentTarget.Character:FindFirstChild(targetPartName)
+            if part then
+                local screenPos = Camera:WorldToViewportPoint(part.Position)
+                local dist = (Vector2.new(screenPos.X, screenPos.Y) - Vector2.new(Mouse.X, Mouse.Y)).Magnitude
+                if dist > fovRadius or (wallCheck and isBehindWall(currentTarget.Character)) or isTeammate(currentTarget) or isPassive(currentTarget) then
+                    currentTarget = nil
+                end
+            else
+                currentTarget = nil
+            end
+        end
+        if not stickyAim or not currentTarget then
+            currentTarget = getClosestTarget()
+        end
+        if currentTarget then
+            aimAt(currentTarget)
+        end
+    else
+        currentTarget = nil
+    end
+end)
+
+Mouse.Button2Down:Connect(function() if aimbotEnabled then isAiming = true end end)
+Mouse.Button2Up:Connect(function() if aimbotEnabled then isAiming = false end end)
+
+AimbotTab:CreateToggle({ Name = "Aimbot", CurrentValue = false, Flag = "Aimbot",
+    Callback = function(v) aimbotEnabled = v fovCircle.Visible = v end })
+AimbotTab:CreateSlider({ Name = "Smoothing", Range = {0, 100}, Increment = 1, CurrentValue = 5, Flag = "Smoothing",
+    Callback = function(v) smoothing = 1 - (v / 100) end })
+AimbotTab:CreateSlider({ Name = "Prediction Strength", Range = {0, 0.2}, Increment = 0.001, CurrentValue = 0.065, Flag = "PredictionStrength",
+    Callback = function(v) predictionStrength = v end })
+AimbotTab:CreateToggle({ Name = "Wall Check", CurrentValue = true, Flag = "WallCheck",
+    Callback = function(v) wallCheck = v end })
+AimbotTab:CreateToggle({ Name = "Sticky Aim", CurrentValue = false, Flag = "StickyAim",
+    Callback = function(v) stickyAim = v end })
+AimbotTab:CreateToggle({ Name = "Team Check", CurrentValue = false, Flag = "TeamCheck",
+    Callback = function(v) teamCheck = v end })
+AimbotTab:CreateToggle({ Name = "Health Check", CurrentValue = false, Flag = "HealthCheck",
+    Callback = function(v) healthCheck = v end })
+AimbotTab:CreateSlider({ Name = "Min Health", Range = {0, 100}, Increment = 1, CurrentValue = 0, Flag = "MinHealth",
+    Callback = function(v) minHealth = v end })
+AimbotTab:CreateSlider({ Name = "Aimbot Fov", Range = {0, 1000}, Increment = 1, CurrentValue = 100, Flag = "AimbotFov",
+    Callback = function(v) fovRadius = v fovCircle.Radius = fovRadius end })
+AimbotTab:CreateDropdown({ Name = "Target Part", Options = {"Head", "Torso", "HumanoidRootPart"}, CurrentOption = {"Head"},
+    MultipleOptions = false, Flag = "TargetPart", Callback = function(v) targetPartName = v[1] end })
+AimbotTab:CreateColorPicker({ Name = "Fov Color", Color = fovColor,
+    Callback = function(v) fovColor = v fovCircle.Color = v end })
+AimbotTab:CreateColorPicker({ Name = "Targeted Fov Color", Color = targetedFovColor,
+    Callback = function(v) targetedFovColor = v end })
+AimbotTab:CreateToggle({ Name = "Rainbow Fov", CurrentValue = false, Flag = "RainbowFov",
+    Callback = function(v) rainbowFov = v end })
+AimbotTab:CreateToggle({ Name = "Ignore Passive Players", CurrentValue = true, Flag = "IgnorePassive",
+    Callback = function(v) ignorePassive = v end })
+AimbotTab:CreateToggle({ Name = "ForceField = Passive", CurrentValue = true, Flag = "ForceFieldPassive",
+    Callback = function(v) forceFieldIsPassive = v end })
+
+---------------------------------------------------------------------------
+-- Utilities: recoil removal
+---------------------------------------------------------------------------
+UtilitiesTab:CreateSection("Recoil Removal")
+
+local recoilRemovalActive = false
+local recoilThread = nil
+
+local function startRecoilRemoval()
+    if recoilThread then return end
+    recoilRemovalActive = true
+    Rayfield:Notify({ Title = "Recoil Removal", Content = "Started! (loops continuously)", Duration = 2 })
+    recoilThread = task.spawn(function()
+        while recoilRemovalActive do
+            local recoil = LocalPlayer:FindFirstChild("Recoil")
+            if recoil then recoil:Destroy() end
+            task.wait(0.1)
+        end
+    end)
+end
+
+local function stopRecoilRemoval()
+    recoilRemovalActive = false
+    if recoilThread then
+        task.cancel(recoilThread)
+        recoilThread = nil
+    end
+    Rayfield:Notify({ Title = "Recoil Removal", Content = "Stopped!", Duration = 2 })
+end
+
+UtilitiesTab:CreateToggle({ Name = "Continuous Recoil Removal (Survives Death)", CurrentValue = false, Flag = "RecoilRemoval",
+    Callback = function(v) if v then startRecoilRemoval() else stopRecoilRemoval() end end })
+UtilitiesTab:CreateDivider()
+
+---------------------------------------------------------------------------
+-- Utilities: heal spam (fires the Medkit's server remote repeatedly)
+---------------------------------------------------------------------------
+UtilitiesTab:CreateSection("Ultra Heal Spam")
+
+local healSpamActive  = false
+local healDelay       = 0.05
+local healSpamRunning = false
+
+local function getMedkit()
+    local character = LocalPlayer.Character
+    if not character then return nil end
+    return character:FindFirstChild("Medkit") or LocalPlayer:FindFirstChild("Medkit")
+end
+
+local function getMedkitRemote()
+    local medkit = getMedkit()
+    return medkit and medkit:FindFirstChild("ActionMain")
+end
+
+local function healOnce()
+    local character = LocalPlayer.Character
+    if not character then return false end
+    local remote = getMedkitRemote()
+    if not remote then return false end
+    local args = { "heal", character }
+    local ok = pcall(function() remote:FireServer(unpack(args)) end)
+    return ok
+end
+
+local function startHealSpam()
+    if healSpamRunning then return end
+    healSpamRunning = true
+    healSpamActive = true
+    local perSecond = math.floor(1 / healDelay)
+    Rayfield:Notify({ Title = "Ultra Heal Spam", Content = "Started! (" .. perSecond .. " heals/sec)", Duration = 3 })
+
+    task.spawn(function()
+        local totalHeals = 0
+        local startTime = tick()
+        local lastReport = 0
+        while healSpamActive do
+            if healOnce() then totalHeals = totalHeals + 1 end
+            local now = tick()
+            if now - lastReport >= 3 then
+                lastReport = now
+                local elapsed = now - startTime
+                local hps = math.floor(totalHeals / elapsed)
+                if totalHeals > 0 then
+                    Rayfield:Notify({ Title = "Heal Stats", Content = "HPS: " .. hps .. " | Total: " .. totalHeals, Duration = 1.5 })
+                end
+            end
+            task.wait(healDelay)
+        end
+    end)
+end
+
+local function stopHealSpam()
+    healSpamActive = false
+    healSpamRunning = false
+    Rayfield:Notify({ Title = "Ultra Heal Spam", Content = "Stopped!", Duration = 2 })
+end
+
+UtilitiesTab:CreateToggle({ Name = "Ultra Heal Spam (Loops Continuously)", CurrentValue = false, Flag = "UltraHealSpam",
+    Callback = function(v) if v then startHealSpam() else stopHealSpam() end end })
+UtilitiesTab:CreateSlider({ Name = "Heal Spam Delay (Seconds)", Range = {0.001, 1}, Increment = 0.001, Suffix = "s",
+    CurrentValue = healDelay, Flag = "HealDelay",
+    Callback = function(v)
+        healDelay = v
+        local perSecond = math.floor(1 / v)
+        Rayfield:Notify({ Title = "Speed Updated", Content = perSecond .. " heals/sec", Duration = 2 })
+        if healSpamActive then
+            stopHealSpam()
+            task.wait(0.1)
+            startHealSpam()
+        end
+    end })
+UtilitiesTab:CreateDivider()
+
+---------------------------------------------------------------------------
+-- Utilities: ESP outline (Highlight instances on other players)
+---------------------------------------------------------------------------
+UtilitiesTab:CreateSection("ESP Outline Chams")
+
+local espEnabled          = false
+local espColor            = Color3.new(1, 0, 0)
+local espOutlineTransparency = 0.2
+local highlights          = {}   -- highlights[player] = Highlight
+local espConnections      = {}
+local espRefreshThread    = nil
+
+local function addESP(player)
+    if not espEnabled then return end
+    if player == LocalPlayer then return end
+    if highlights[player] then return end
+    local character = player.Character
+    if not character or not character:FindFirstChild("HumanoidRootPart") then return end
+
+    local highlight = Instance.new("Highlight")
+    highlight.Adornee = character
+    highlight.FillColor = espColor
+    highlight.FillTransparency = 1
+    highlight.OutlineColor = espColor
+    highlight.OutlineTransparency = espOutlineTransparency
+    highlight.Name = "ESPOutline"
+    highlight.Parent = character
+    highlights[player] = highlight
+
+    local conn = player.CharacterAdded:Connect(function()
+        if highlights[player] then
+            highlights[player]:Destroy()
+            highlights[player] = nil
+        end
+        task.wait(0.5)
+        addESP(player)
+    end)
+    table.insert(espConnections, conn)
+end
+
+local function removeESP(player)
+    if highlights[player] then
+        highlights[player]:Destroy()
+        highlights[player] = nil
+    end
+end
+
+local function setESP(enabled)
+    if enabled then
+        for _, player in pairs(Players:GetPlayers()) do addESP(player) end
+        if not espRefreshThread then
+            espRefreshThread = task.spawn(function()
+                while espEnabled do
+                    task.wait(1)
+                    for _, player in pairs(Players:GetPlayers()) do
+                        if player ~= LocalPlayer and not highlights[player] then addESP(player) end
+                    end
+                end
+            end)
+        end
+    else
+        if espRefreshThread then
+            task.cancel(espRefreshThread)
+            espRefreshThread = nil
+        end
+        for _, highlight in pairs(highlights) do
+            if highlight then highlight:Destroy() end
+        end
+        highlights = {}
+        for _, conn in pairs(espConnections) do conn:Disconnect() end
+        espConnections = {}
+    end
+end
+
+UtilitiesTab:CreateToggle({ Name = "Enable ESP Outline", CurrentValue = false, Flag = "ESPEnabled",
+    Callback = function(v) espEnabled = v setESP(v) end })
+UtilitiesTab:CreateColorPicker({ Name = "Outline Color", Color = espColor, Flag = "ESPColor",
+    Callback = function(v)
+        espColor = v
+        for _, highlight in pairs(highlights) do
+            if highlight then highlight.FillColor = v highlight.OutlineColor = v end
+        end
+    end })
+UtilitiesTab:CreateSlider({ Name = "Outline Transparency", Range = {0, 1}, Increment = 0.05, Suffix = "",
+    CurrentValue = espOutlineTransparency, Flag = "ESPOutlineTransparency",
+    Callback = function(v)
+        espOutlineTransparency = v
+        for _, highlight in pairs(highlights) do
+            if highlight then highlight.OutlineTransparency = v end
+        end
+    end })
+UtilitiesTab:CreateDivider()
+
+---------------------------------------------------------------------------
+-- Utilities: self-destruct and status
+---------------------------------------------------------------------------
+UtilitiesTab:CreateButton({ Name = "DESTROY SCRIPT AND CLEAN UP",
+    Callback = function()
+        Rayfield:Notify({ Title = "Self-Destruct", Content = "Destroying...", Duration = 3 })
+        task.spawn(function()
+            stopHealSpam()
+            stopRecoilRemoval()
+            stopModLoop()
+            setESP(false)
+            if Rayfield and Rayfield.Destroy then Rayfield:Destroy() end
+            highlights = {}
+            espConnections = {}
+            fovCircle:Remove()
+            local self = script
+            if self then self:Destroy() end
+        end)
+    end })
+UtilitiesTab:CreateDivider()
+
+UtilitiesTab:CreateButton({ Name = "Status: Ready",
+    Callback = function()
+        local status = "Aimbot: " .. (aimbotEnabled and "Active" or "Inactive")
+        status = status .. "\nWall Check: " .. (wallCheck and "ON" or "OFF")
+        status = status .. "\nPassive Ignore: " .. (ignorePassive and "ON" or "OFF")
+        status = status .. "\nForceField Passive: " .. (forceFieldIsPassive and "ON" or "OFF")
+        status = status .. "\nSticky Aim: " .. (stickyAim and "ON" or "OFF")
+        status = status .. "\nFOV: " .. fovRadius .. "°"
+        status = status .. "\nSmoothing: " .. math.floor((1 - smoothing) * 100) .. "%"
+        status = status .. "\nPrediction: " .. predictionStrength
+        status = status .. "\nTarget: " .. targetPartName
+        status = status .. "\nESP: " .. (espEnabled and "ON" or "OFF")
+        status = status .. "\nRecoil: " .. (recoilRemovalActive and "ON (looping)" or "OFF")
+        status = status .. "\nHeal: " .. (healSpamActive and "ULTRA SPAM" or "OFF")
+        Rayfield:Notify({ Title = "Status", Content = status, Duration = 5 })
+    end })
+
+---------------------------------------------------------------------------
+-- Weapon mods tab
+---------------------------------------------------------------------------
+WeaponModsTab:CreateSection("Weapon Stats Overrides")
+for modName, mod in pairs(WEAPON_MODS) do
+    WeaponModsTab:CreateToggle({ Name = mod.display_name, CurrentValue = false, Flag = "WeaponMod_" .. modName,
+        Callback = function(v)
+            modEnabled[modName] = v
+            applyModsToAll()
+            updateModLoop()
+        end })
+end
+
+---------------------------------------------------------------------------
+-- Startup
+---------------------------------------------------------------------------
+Players.PlayerAdded:Connect(function(player) addESP(player) end)
+Players.PlayerRemoving:Connect(function(player) removeESP(player) end)
+for _, player in pairs(Players:GetPlayers()) do
+    player.CharacterAdded:Connect(function()
+        task.wait(0.5)
+        addESP(player)
+    end)
+end
+for _, player in pairs(Players:GetPlayers()) do
+    if player ~= LocalPlayer then addESP(player) end
+end
+
+Rayfield:Notify({ Title = "Town Aimbot + Utilities + Weapon Mods",
+    Content = "Hold RMB to aim. Recoil & Heal loop continuously, even after death.", Duration = 4 })
+Rayfield:LoadConfiguration()
+
+LocalPlayer.CharacterRemoving:Connect(function() end)
